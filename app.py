@@ -137,28 +137,30 @@ def _update_waveform(station_id):
 
 @st.fragment(run_every=3)
 def leader_updater():
-    """只有持有 Leader Lock 的管理者負責更新 Redis。"""
-
     owner = st.session_state.get("eew_leader_owner")
 
     if not owner:
         return
 
     def ensure_leader():
-        now = time.time()
-        last_renew = st.session_state.get(
-            "eew_last_leader_renew",
-            0,
-        )
-
-        if now - last_renew < 5:
-            return True
-
-        if not renew_leader(owner):
+        # 確認目前 Session 仍持有 Leader Lock
+        if get_redis().get(LOCK_KEY) != owner:
             st.session_state.pop("eew_leader_owner", None)
             return False
 
-        st.session_state["eew_last_leader_renew"] = now
+        now = time.time()
+        last_renew = st.session_state.get(
+            "eew_last_leader_renew", 0
+        )
+
+        # 每 5 秒續租一次
+        if now - last_renew >= 5:
+            if not renew_leader(owner):
+                st.session_state.pop("eew_leader_owner", None)
+                return False
+
+            st.session_state["eew_last_leader_renew"] = now
+
         return True
 
     try:
@@ -167,13 +169,8 @@ def leader_updater():
 
         now = time.time()
 
-        # ----------------------------------------------------
         # 系統狀態：每 15 秒更新
-        # ----------------------------------------------------
-        if (
-            now - st.session_state.get("eew_last_status_poll", 0)
-            >= 15
-        ):
+        if now - st.session_state.get("eew_last_status_poll", 0) >= 15:
             status_results = []
 
             for endpoint, cache_key in (
@@ -184,10 +181,7 @@ def leader_updater():
                 if not ensure_leader():
                     return
 
-                result = _fetch_and_cache(
-                    endpoint,
-                    key=cache_key,
-                )
+                result = _fetch_and_cache(endpoint, key=cache_key)
                 status_results.append(result)
 
             stations = status_results[1][0]
@@ -199,13 +193,8 @@ def leader_updater():
 
             st.session_state["eew_last_status_poll"] = now
 
-        # ----------------------------------------------------
         # 上傳狀態：每 30 秒更新
-        # ----------------------------------------------------
-        if (
-            now - st.session_state.get("eew_last_upload_poll", 0)
-            >= 30
-        ):
+        if now - st.session_state.get("eew_last_upload_poll", 0) >= 30:
             if not ensure_leader():
                 return
 
@@ -216,12 +205,9 @@ def leader_updater():
 
             st.session_state["eew_last_upload_poll"] = now
 
-        # ----------------------------------------------------
-        # 波形：每次 Leader Fragment 執行時更新
-        # ----------------------------------------------------
+        # 波形：每 3 秒更新
         station_ids = st.session_state.get(
-            "eew_cached_station_ids",
-            [],
+            "eew_cached_station_ids", []
         )
 
         for station_id in station_ids:
