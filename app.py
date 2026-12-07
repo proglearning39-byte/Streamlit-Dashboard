@@ -83,41 +83,56 @@ def api_get(path, params=None, timeout=12):
 
 
 def _fetch_and_cache(path, params=None, key=None, timeout=12):
-    data, error, elapsed = api_fetch(path, params=params, timeout=timeout)
+    data, error, elapsed = api_fetch(
+        path,
+        params=params,
+        timeout=timeout,
+    )
+
     if data is not None and key:
         write_snapshot(key, data, elapsed_ms=elapsed)
-    elif error and key:
-        try:
-            get_redis().set(f"{key}:last_error", error, ex=300)
-        except Exception:
-            pass
+
     return data, error, elapsed
 
 
 def _update_waveform(station_id):
     key = f"eew:snapshot:waveform:{station_id}"
     r = get_redis()
+
+    # Leader 直接讀取 Redis 最新波形，不能使用 Viewer 的 2 秒快取。
     raw = r.get(key)
     old = None
+
     if raw:
         try:
             old = json.loads(raw).get("data")
         except (ValueError, TypeError):
             old = None
-    # API maximum is 180 seconds: prime with 180s, then merge rolling 60s.
+
+    # API 最長 180 秒：初次取得 180 秒，之後每次取得最近 60 秒合併。
     seconds = 60 if old else 180
+
     data, error, elapsed = api_fetch(
         f"/api/v1/waveforms/{station_id}",
-        params={"seconds": seconds}, timeout=15,
+        params={"seconds": seconds},
+        timeout=15,
     )
+
     if data is None:
-        try:
-            r.set(f"{key}:last_error", error or "波形取得失敗", ex=300)
-        except Exception:
-            pass
+        # 保留上一份成功快取，不額外建立錯誤 Redis Key。
         return
-    merged = merge_waveform_snapshots(old, data, keep_seconds=WAVEFORM_SECONDS)
-    write_snapshot(key, merged, elapsed_ms=elapsed)
+
+    merged = merge_waveform_snapshots(
+        old,
+        data,
+        keep_seconds=WAVEFORM_SECONDS,
+    )
+
+    write_snapshot(
+        key,
+        merged,
+        elapsed_ms=elapsed,
+    )
 
 
 @st.fragment(run_every=1)
