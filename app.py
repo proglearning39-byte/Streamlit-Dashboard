@@ -135,48 +135,101 @@ def _update_waveform(station_id):
     )
 
 
-@st.fragment(run_every=1)
+@st.fragment(run_every=3)
 def leader_updater():
-    """Only the administrator session holding the Redis lease refreshes snapshots."""
+    """只有持有 Leader Lock 的管理者負責更新 Redis。"""
+
     owner = st.session_state.get("eew_leader_owner")
+
     if not owner:
         return
-    try:
-        r = get_redis()
-        if r.get(RUNNING_KEY) != "1":
-            release_leader(owner)
-            st.session_state.pop("eew_leader_owner", None)
-            return
+
+    def ensure_leader():
+        now = time.time()
+        last_renew = st.session_state.get(
+            "eew_last_leader_renew",
+            0,
+        )
+
+        if now - last_renew < 5:
+            return True
+
         if not renew_leader(owner):
             st.session_state.pop("eew_leader_owner", None)
+            return False
+
+        st.session_state["eew_last_leader_renew"] = now
+        return True
+
+    try:
+        if not ensure_leader():
             return
+
         now = time.time()
-        if now - st.session_state.get("eew_last_status_poll", 0) >= 5:
+
+        # ----------------------------------------------------
+        # 系統狀態：每 15 秒更新
+        # ----------------------------------------------------
+        if (
+            now - st.session_state.get("eew_last_status_poll", 0)
+            >= 15
+        ):
             status_results = []
+
             for endpoint, cache_key in (
                 ("/health", "eew:snapshot:health"),
                 ("/api/v1/stations", "eew:snapshot:stations"),
                 ("/api/v1/metrics", "eew:snapshot:metrics"),
-                ("/api/v1/upload-status", "eew:snapshot:upload-status"),
             ):
-                if r.get(RUNNING_KEY) != "1" or not renew_leader(owner):
-                    st.session_state.pop("eew_leader_owner", None)
+                if not ensure_leader():
                     return
-                status_results.append(_fetch_and_cache(endpoint, key=cache_key))
+
+                result = _fetch_and_cache(
+                    endpoint,
+                    key=cache_key,
+                )
+                status_results.append(result)
+
             stations = status_results[1][0]
-            st.session_state["eew_last_status_poll"] = now
+
             if stations is not None:
-                st.session_state["eew_cached_station_ids"] = get_station_ids(stations)
-        station_ids = st.session_state.get("eew_cached_station_ids", [])
-        if not station_ids:
-            stations, _, _ = api_fetch("/api/v1/stations")
-            station_ids = get_station_ids(stations)
-            st.session_state["eew_cached_station_ids"] = station_ids
-        for station_id in station_ids:
-            if r.get(RUNNING_KEY) != "1" or not renew_leader(owner):
-                st.session_state.pop("eew_leader_owner", None)
+                st.session_state["eew_cached_station_ids"] = (
+                    get_station_ids(stations)
+                )
+
+            st.session_state["eew_last_status_poll"] = now
+
+        # ----------------------------------------------------
+        # 上傳狀態：每 30 秒更新
+        # ----------------------------------------------------
+        if (
+            now - st.session_state.get("eew_last_upload_poll", 0)
+            >= 30
+        ):
+            if not ensure_leader():
                 return
+
+            _fetch_and_cache(
+                "/api/v1/upload-status",
+                key="eew:snapshot:upload-status",
+            )
+
+            st.session_state["eew_last_upload_poll"] = now
+
+        # ----------------------------------------------------
+        # 波形：每次 Leader Fragment 執行時更新
+        # ----------------------------------------------------
+        station_ids = st.session_state.get(
+            "eew_cached_station_ids",
+            [],
+        )
+
+        for station_id in station_ids:
+            if not ensure_leader():
+                return
+
             _update_waveform(station_id)
+
     except Exception as exc:
         st.session_state["eew_leader_error"] = str(exc)
 
