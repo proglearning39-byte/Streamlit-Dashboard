@@ -1,13 +1,16 @@
 
-import streamlit as st
-import requests
-import pandas as pd
+import time
+from datetime import datetime, timedelta, timezone
 
-from datetime import datetime, timezone
+import pandas as pd
+import plotly.graph_objects as go
+import requests
+import streamlit as st
+from plotly.subplots import make_subplots
 
 
 # ============================================================
-# 頁面設定
+# Page configuration
 # ============================================================
 
 st.set_page_config(
@@ -17,30 +20,33 @@ st.set_page_config(
 )
 
 st.title("🌏 EEW 即時地震監控")
-st.caption("即時測站、三分量波形、資料延遲、AI 推論與上傳任務狀態")
-
-
-# ============================================================
-# API 設定
-# ============================================================
+st.caption("即時地震波形、測站資料延遲、AI 推論與事件上傳狀態")
 
 API_URL = st.secrets.get("EEW_API_URL", "").rstrip("/")
 API_TOKEN = st.secrets.get("EEW_API_TOKEN", "")
 
-if not API_URL:
-    st.error("尚未設定 EEW_API_URL，請檢查 Streamlit Secrets。")
-    st.stop()
+TAIPEI_TZ = timezone(timedelta(hours=8))
+WAVEFORM_SECONDS = 60
+WAVEFORM_REFRESH_SECONDS = 1
 
 HEADERS = {}
-
 if API_TOKEN:
     HEADERS["Authorization"] = f"Bearer {API_TOKEN}"
 
 
-def api_get(path, params=None, timeout=15):
-    """呼叫 EEW FastAPI，統一處理錯誤。"""
+# ============================================================
+# API client
+# ============================================================
+
+def api_get(path, params=None, timeout=12):
+    """回傳 (JSON data, error message, response time ms)。"""
+
+    if not API_URL:
+        return None, "尚未設定 EEW_API_URL", None
 
     url = f"{API_URL}/{path.lstrip('/')}"
+
+    start = time.perf_counter()
 
     try:
         response = requests.get(
@@ -50,45 +56,148 @@ def api_get(path, params=None, timeout=15):
             timeout=timeout,
         )
 
+        elapsed_ms = (time.perf_counter() - start) * 1000
         response.raise_for_status()
-        return response.json(), None
+
+        return response.json(), None, elapsed_ms
 
     except requests.exceptions.Timeout:
-        return None, "API 連線逾時"
+        elapsed_ms = (time.perf_counter() - start) * 1000
+        return None, "API 連線逾時", elapsed_ms
 
     except requests.exceptions.ConnectionError:
-        return None, "無法連線至 API，請確認 Cloudflare Tunnel"
+        elapsed_ms = (time.perf_counter() - start) * 1000
+        return None, "無法連線至 API", elapsed_ms
 
     except requests.exceptions.HTTPError as exc:
-        status = (
+        elapsed_ms = (time.perf_counter() - start) * 1000
+        code = (
             exc.response.status_code
             if exc.response is not None
             else "未知"
         )
 
-        if status in (401, 403):
-            return None, "API 驗證失敗，請檢查 EEW_API_TOKEN"
+        if code in (401, 403):
+            return None, "API Token 驗證失敗", elapsed_ms
 
-        return None, f"API HTTP 錯誤：{status}"
+        return None, f"API HTTP 錯誤：{code}", elapsed_ms
 
     except (ValueError, requests.exceptions.RequestException) as exc:
-        return None, f"API 回應錯誤：{exc}"
+        elapsed_ms = (time.perf_counter() - start) * 1000
+        return None, f"API 回應錯誤：{exc}", elapsed_ms
 
 
 # ============================================================
-# 共用資料處理函式
+# Time formatting
 # ============================================================
 
-def get_station_ids(station_data):
-    """取得測站 ID，兼容字典與列表格式。"""
+def parse_datetime(value):
+    """解析 ISO 8601 或 Unix timestamp。"""
 
-    if not isinstance(station_data, dict):
+    if value is None:
+        return None
+
+    try:
+        if isinstance(value, (int, float)):
+            return datetime.fromtimestamp(
+                float(value),
+                tz=timezone.utc,
+            )
+
+        dt = pd.to_datetime(
+            value,
+            utc=True,
+            errors="coerce",
+        )
+
+        if pd.isna(dt):
+            return None
+
+        return dt.to_pydatetime()
+
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def format_taipei_time(value):
+    """將時間轉成台灣時間 UTC+8。"""
+
+    dt = parse_datetime(value)
+
+    if dt is None:
+        return "—"
+
+    return dt.astimezone(TAIPEI_TZ).strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+
+
+def format_duration_ms(value):
+    if value is None:
+        return "—"
+
+    try:
+        value = float(value)
+    except (ValueError, TypeError):
+        return "—"
+
+    if value < 1000:
+        return f"{value:.1f} ms"
+
+    return f"{value / 1000:.2f} 秒"
+
+
+def format_packet_age(value):
+    """計算最後封包距離現在多久。"""
+
+    dt = parse_datetime(value)
+
+    if dt is None:
+        return "—"
+
+    elapsed = (
+        datetime.now(timezone.utc) - dt.astimezone(timezone.utc)
+    ).total_seconds()
+
+    if elapsed < -1:
+        return f"時間差異 {abs(elapsed):.1f} 秒"
+
+    elapsed = max(0, elapsed)
+
+    if elapsed < 60:
+        return f"{elapsed:.1f} 秒"
+
+    if elapsed < 3600:
+        return f"{elapsed / 60:.1f} 分鐘"
+
+    return f"{elapsed / 3600:.1f} 小時"
+
+
+# ============================================================
+# Data structure helpers
+# ============================================================
+
+def get_station_ids(data):
+    """從 stations API 取得測站清單。"""
+
+    if not isinstance(data, dict):
         return []
 
-    stations = station_data.get("stations", station_data)
+    stations = data.get("stations", data)
 
     if isinstance(stations, dict):
-        return list(stations.keys())
+        excluded = {
+            "status",
+            "api_timestamp",
+            "message",
+            "count",
+        }
+
+        return [
+            key for key, value in stations.items()
+            if key not in excluded
+            and isinstance(value, (dict, bool, str))
+        ]
 
     if isinstance(stations, list):
         result = []
@@ -104,24 +213,41 @@ def get_station_ids(station_data):
                 if sid:
                     result.append(sid)
 
+            elif isinstance(item, str):
+                result.append(item)
+
         return result
 
     return []
 
 
-def get_station_metrics(metrics_data, station_id):
-    """取得單一測站的 Metrics。"""
+def get_metrics_stations(data):
+    """取得 Metrics 中的測站字典。"""
 
-    if not isinstance(metrics_data, dict):
+    if not isinstance(data, dict):
         return {}
 
-    stations = metrics_data.get("stations", metrics_data)
+    stations = data.get(
+        "stations",
+        data.get("station_metrics", data),
+    )
 
     if isinstance(stations, dict):
-        result = stations.get(station_id, {})
-        return result if isinstance(result, dict) else {}
+        return {
+            key: value
+            for key, value in stations.items()
+            if isinstance(value, dict)
+            and (
+                "data_latency_ms" in value
+                or "last_packet_received_at" in value
+                or "buffer_valid" in value
+                or "inference" in value
+            )
+        }
 
     if isinstance(stations, list):
+        result = {}
+
         for item in stations:
             if not isinstance(item, dict):
                 continue
@@ -132,338 +258,366 @@ def get_station_metrics(metrics_data, station_id):
                 or item.get("id")
             )
 
-            if sid == station_id:
-                return item
+            if sid:
+                result[sid] = item
+
+        return result
 
     return {}
 
 
-def format_latency(value):
-    """將毫秒延遲轉換成容易閱讀的格式。"""
+# ============================================================
+# Upload status helpers
+# ============================================================
 
-    if value is None:
-        return "—"
+def get_upload_statuses(data):
+    if not isinstance(data, dict):
+        return {}
 
-    try:
-        value = float(value)
-    except (TypeError, ValueError):
-        return "—"
+    statuses = data.get("statuses", data)
 
-    if value < 1000:
-        return f"{value:.0f} ms"
+    if not isinstance(statuses, dict):
+        return {}
 
-    return f"{value / 1000:.2f} 秒"
-
-
-def parse_timestamp(value):
-    """解析 ISO 時間或 Unix 時間戳。"""
-
-    if value is None:
-        return None
-
-    try:
-        if isinstance(value, (int, float)):
-            return datetime.fromtimestamp(
-                value,
-                tz=timezone.utc,
-            )
-
-        result = pd.to_datetime(
-            value,
-            utc=True,
-            errors="coerce",
-        )
-
-        if pd.isna(result):
-            return None
-
-        return result.to_pydatetime()
-
-    except (TypeError, ValueError, OverflowError):
-        return None
+    return statuses
 
 
-def format_timestamp(value):
-    """顯示時間，統一使用台灣時間。"""
+def translate_upload_status(status):
+    """將 API 狀態轉成使用者看得懂的文字。"""
 
-    dt = parse_timestamp(value)
+    status = str(status or "").upper()
 
-    if dt is None:
-        return "—"
+    if status == "SUCCESS":
+        return "成功", "success"
 
-    return dt.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    if status in ("FAILED", "ERROR"):
+        return "失敗", "error"
 
+    retry_states = {
+        "RETRY",
+        "RETRYING",
+        "RETRY_WAIT",
+        "PENDING",
+        "QUEUED",
+        "PROCESSING",
+        "IN_PROGRESS",
+        "RUNNING",
+        "WAITING",
+    }
 
-def packet_age(value):
-    """計算最後收到封包距離現在多久。"""
+    if status in retry_states or "RETRY" in status:
+        return "重試中", "warning"
 
-    dt = parse_timestamp(value)
+    if status:
+        return status, "info"
 
-    if dt is None:
-        return "—"
-
-    now = datetime.now(timezone.utc)
-    seconds = max(0, (now - dt).total_seconds())
-
-    if seconds < 60:
-        return f"{seconds:.1f} 秒前"
-
-    if seconds < 3600:
-        return f"{seconds / 60:.1f} 分鐘前"
-
-    return f"{seconds / 3600:.1f} 小時前"
-
-
-def get_component_packet_time(station_metric, component):
-    """取得 Z/N/E 最後收到封包的時間。"""
-
-    packet_info = station_metric.get("last_packet_received_at", {})
-
-    if isinstance(packet_info, dict):
-        return packet_info.get(component)
-
-    return None
+    return "尚無紀錄", "info"
 
 
 # ============================================================
-# 波形繪圖
+# Plotly waveform
 # ============================================================
 
-def plot_waveform(component, component_data, seconds, sampling_rate):
-    """依照指定秒數繪製 Unix 時間戳波形。"""
+def create_waveform_figure(waveform_data):
+    """建立白底藍線 Z/N/E 即時波形。"""
 
-    if not isinstance(component_data, dict):
-        st.info(f"{component} 分量目前沒有資料。")
-        return
+    components = waveform_data.get("components", {})
+    sampling_rate = float(
+        waveform_data.get("sampling_rate") or 20.0
+    )
 
-    values = component_data.get("data", [])
-    timestamps = component_data.get("timestamps", [])
+    fig = make_subplots(
+        rows=3,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.075,
+        subplot_titles=(
+            "Z - Vertical",
+            "N - North / South",
+            "E - East / West",
+        ),
+    )
 
-    if not values:
-        st.info(f"{component} 分量目前沒有資料。")
-        return
+    component_names = ["Z", "N", "E"]
+    colors = {
+        "Z": "#2563EB",
+        "N": "#2563EB",
+        "E": "#2563EB",
+    }
 
-    if len(timestamps) != len(values):
-        st.warning(
-            f"{component} 分量的時間戳與資料筆數不一致，"
-            "暫時使用樣本序號顯示。"
-        )
+    all_times = []
 
-        chart_data = pd.DataFrame({
-            component: pd.to_numeric(
-                pd.Series(values),
-                errors="coerce",
+    for row, component in enumerate(component_names, start=1):
+
+        component_data = components.get(component, {})
+
+        if not isinstance(component_data, dict):
+            continue
+
+        values = component_data.get("data", [])
+        timestamps = component_data.get("timestamps", [])
+
+        if not values or not timestamps:
+            continue
+
+        if len(values) != len(timestamps):
+            continue
+
+        try:
+            df = pd.DataFrame({
+                "timestamp": pd.to_numeric(
+                    pd.Series(timestamps),
+                    errors="coerce",
+                ),
+                "value": pd.to_numeric(
+                    pd.Series(values),
+                    errors="coerce",
+                ),
+            })
+
+            df = df.dropna()
+
+            # 取樣率 20 Hz、固定顯示最近 60 秒。
+            # 即使 API 回傳整個 4000 筆 Buffer，
+            # 前端仍只繪製最後 1200 筆。
+            max_samples = int(
+                WAVEFORM_SECONDS * sampling_rate
             )
-        })
 
-        chart_data = chart_data.dropna()
+            df = df.tail(max_samples)
 
-        if not chart_data.empty:
-            st.line_chart(
-                chart_data,
-                height=180,
+            if df.empty:
+                continue
+
+            # API timestamp 為 Unix 秒。
+            # 轉換成台灣時間後，移除 timezone 資訊，
+            # 避免瀏覽器再次轉換造成時間軸偏移。
+            df["time"] = (
+                pd.to_datetime(
+                    df["timestamp"],
+                    unit="s",
+                    utc=True,
+                    errors="coerce",
+                )
+                .dt.tz_convert("Asia/Taipei")
+                .dt.tz_localize(None)
             )
 
-        return
+            df = df.dropna(subset=["time"])
 
-    try:
-        values_series = pd.to_numeric(
-            pd.Series(values),
-            errors="coerce",
+            if df.empty:
+                continue
+
+            all_times.extend(df["time"].tolist())
+
+            fig.add_trace(
+                go.Scatter(
+                    x=df["time"],
+                    y=df["value"],
+                    mode="lines",
+                    name=component,
+                    line={
+                        "color": colors[component],
+                        "width": 1.25,
+                    },
+                    hovertemplate=(
+                        "%{x|%Y-%m-%d %H:%M:%S.%L}"
+                        "<br>振幅：%{y}"
+                        "<extra>" + component + "</extra>"
+                    ),
+                ),
+                row=row,
+                col=1,
+            )
+
+        except (ValueError, TypeError, OverflowError):
+            continue
+
+    if all_times:
+        latest_time = max(all_times)
+        earliest_time = latest_time - timedelta(
+            seconds=WAVEFORM_SECONDS
         )
 
-        timestamps_series = pd.to_numeric(
-            pd.Series(timestamps),
-            errors="coerce",
+        fig.update_xaxes(
+            range=[earliest_time, latest_time],
+            tickformat="%H:%M:%S",
+            showgrid=True,
+            gridcolor="#E5E7EB",
+            linecolor="#CBD5E1",
+            zeroline=False,
         )
 
-        chart_data = pd.DataFrame({
-            "timestamp": timestamps_series,
-            component: values_series,
-        })
+    fig.update_yaxes(
+        showgrid=True,
+        gridcolor="#E5E7EB",
+        zeroline=True,
+        zerolinecolor="#CBD5E1",
+    )
 
-        chart_data = chart_data.dropna()
+    fig.update_layout(
+        height=650,
+        margin={
+            "l": 55,
+            "r": 20,
+            "t": 65,
+            "b": 45,
+        },
+        paper_bgcolor="#FFFFFF",
+        plot_bgcolor="#FFFFFF",
+        font={
+            "color": "#1F2937",
+            "size": 12,
+        },
+        showlegend=False,
+        hovermode="x unified",
+        uirevision="eew-live-waveform",
+    )
 
-        # 依照使用者選擇的時間範圍，
-        # 只顯示最後 N 秒的資料。
-        expected_samples = int(seconds * sampling_rate)
+    fig.update_annotations(
+        font={
+            "color": "#334155",
+            "size": 13,
+        }
+    )
 
-        if expected_samples > 0:
-            chart_data = chart_data.tail(expected_samples)
+    fig.update_xaxes(title_text="波形時間（台灣時間 UTC+8）", row=3)
 
-        # API timestamps 是 Unix 秒，
-        # 必須指定 unit="s"，不能使用 Pandas 預設奈秒。
-        chart_data["time"] = pd.to_datetime(
-            chart_data["timestamp"],
-            unit="s",
-            utc=True,
-            errors="coerce",
-        )
-
-        chart_data = chart_data.dropna(subset=["time"])
-
-        chart_data = chart_data.set_index("time")
-
-        chart_data = chart_data[[component]]
-
-        if chart_data.empty:
-            st.info(f"{component} 分量沒有可繪製的有效資料。")
-            return
-
-        st.line_chart(
-            chart_data,
-            height=180,
-        )
-
-        st.caption(
-            f"資料筆數：{len(chart_data)}｜"
-            f"取樣率：{sampling_rate} Hz｜"
-            f"顯示範圍：最近 {seconds} 秒"
-        )
-
-    except (TypeError, ValueError, OverflowError) as exc:
-        st.warning(f"{component} 波形處理失敗：{exc}")
+    return fig
 
 
 # ============================================================
-# 即時監控主畫面
+# Configuration validation
+# ============================================================
+
+if not API_URL:
+    st.error("請先在 Streamlit Secrets 設定 EEW_API_URL。")
+    st.stop()
+
+if not API_TOKEN:
+    st.error("請先在 Streamlit Secrets 設定 EEW_API_TOKEN。")
+    st.stop()
+
+
+# ============================================================
+# Section 1: System status and latency
+# Refresh every 5 seconds
 # ============================================================
 
 @st.fragment(run_every=5)
-def live_dashboard():
+def system_monitor():
 
-    # 每 5 秒重新取得 API 資料
-    health, health_error = api_get("/health")
-    stations_data, stations_error = api_get("/api/v1/stations")
-    metrics_data, metrics_error = api_get("/api/v1/metrics")
-    upload_data, upload_error = api_get("/api/v1/upload-status")
+    st.subheader("一、系統與測站狀態")
 
-    st.caption(
-        "最後更新時間："
-        + datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    health, health_error, health_ms = api_get("/health")
+    stations_data, stations_error, stations_ms = api_get(
+        "/api/v1/stations"
+    )
+    metrics_data, metrics_error, metrics_ms = api_get(
+        "/api/v1/metrics"
     )
 
-    # ========================================================
-    # 1. 系統連線狀態
-    # ========================================================
-
-    st.subheader("一、系統連線狀態")
-
     if health_error:
-        st.error(f"健康檢查失敗：{health_error}")
-
+        st.error(f"API 健康檢查失敗：{health_error}")
     else:
-        c1, c2, c3, c4 = st.columns(4)
+        cols = st.columns(4)
 
-        c1.metric(
+        cols[0].metric(
             "API 狀態",
             health.get("status", "未知"),
         )
 
-        c2.metric(
+        cols[1].metric(
             "SeedLink",
-            "正常" if health.get("seedlink_connected") else "異常",
+            "正常"
+            if health.get("seedlink_connected")
+            else "異常",
         )
 
-        c3.metric(
-            "測站數量",
+        cols[2].metric(
+            "測站總數",
             health.get("stations_count", "—"),
         )
 
-        c4.metric(
+        cols[3].metric(
             "有效測站",
             health.get("stations_valid", "—"),
         )
 
-    st.divider()
+    station_ids = get_station_ids(stations_data)
 
-    # ========================================================
-    # 2. 測站狀態與資料延遲
-    # ========================================================
+    metrics_stations = get_metrics_stations(metrics_data)
 
-    st.subheader("二、測站狀態與資料延遲")
+    # 如果 stations API 暫時失敗，
+    # 優先使用 Metrics 的測站清單。
+    if not station_ids:
+        station_ids = list(metrics_stations.keys())
+
+    st.session_state["eew_station_ids"] = station_ids
 
     if stations_error:
-        st.warning(f"無法取得測站資料：{stations_error}")
-        station_ids = []
+        st.warning(f"測站清單取得失敗：{stations_error}")
 
-    else:
-        station_ids = get_station_ids(stations_data)
+    if metrics_error:
+        st.warning(f"Metrics 取得失敗：{metrics_error}")
 
     if station_ids:
 
-        # 測站狀態卡片
-        cols = st.columns(min(len(station_ids), 7))
-
-        for index, station_id in enumerate(station_ids):
-
-            station_metric = get_station_metrics(
-                metrics_data,
-                station_id,
-            )
-
-            with cols[index % len(cols)]:
-
-                st.markdown(f"**{station_id}**")
-
-                buffer_valid = station_metric.get("buffer_valid")
-                buffer_full = station_metric.get("buffer_full")
-
-                if buffer_valid is True:
-                    st.success("資料有效")
-
-                elif buffer_valid is False:
-                    st.warning("資料尚未有效")
-
-                else:
-                    st.info("狀態未知")
-
-                if buffer_full is not None:
-                    st.caption(
-                        "Buffer：" +
-                        ("已滿" if buffer_full else "未滿")
-                    )
-
-        # 各測站延遲表格
         st.markdown("#### 各測站資料延遲")
 
         latency_rows = []
 
         for station_id in station_ids:
 
-            station_metric = get_station_metrics(
-                metrics_data,
-                station_id,
+            metric = metrics_stations.get(station_id, {})
+
+            packet_times = metric.get(
+                "last_packet_received_at",
+                {},
             )
 
-            latency = station_metric.get("data_latency_ms")
+            if not isinstance(packet_times, dict):
+                packet_times = {}
 
-            latest_sample = station_metric.get(
-                "latest_sample_timestamp"
-            )
+            inference = metric.get("inference", {})
 
-            packet_times = {
-                component: get_component_packet_time(
-                    station_metric,
-                    component,
-                )
-                for component in ["Z", "N", "E"]
-            }
+            if not isinstance(inference, dict):
+                inference = {}
 
             latency_rows.append({
                 "測站": station_id,
                 "Buffer 有效": (
                     "是"
-                    if station_metric.get("buffer_valid") is True
+                    if metric.get("buffer_valid") is True
                     else "否"
-                    if station_metric.get("buffer_valid") is False
-                    else "未知"
+                    if metric.get("buffer_valid") is False
+                    else "—"
                 ),
-                "資料延遲": format_latency(latency),
-                "最新樣本時間": format_timestamp(latest_sample),
-                "Z 最後封包": packet_age(packet_times["Z"]),
-                "N 最後封包": packet_age(packet_times["N"]),
-                "E 最後封包": packet_age(packet_times["E"]),
+                "Buffer 已滿": (
+                    "是"
+                    if metric.get("buffer_full") is True
+                    else "否"
+                    if metric.get("buffer_full") is False
+                    else "—"
+                ),
+                "資料延遲": format_duration_ms(
+                    metric.get("data_latency_ms")
+                ),
+                "Z 封包延遲": format_packet_age(
+                    packet_times.get("Z")
+                ),
+                "N 封包延遲": format_packet_age(
+                    packet_times.get("N")
+                ),
+                "E 封包延遲": format_packet_age(
+                    packet_times.get("E")
+                ),
+                "AI 推論延遲": format_duration_ms(
+                    inference.get("last_inference_latency_ms")
+                ),
+                "最新樣本時間（UTC+8）": format_taipei_time(
+                    metric.get("latest_sample_timestamp")
+                ),
             })
 
         st.dataframe(
@@ -473,268 +627,285 @@ def live_dashboard():
         )
 
         st.caption(
-            "資料延遲使用 API 回傳的 data_latency_ms；"
-            "封包時間則依各分量 last_packet_received_at 計算。"
+            "資料延遲、封包延遲與 AI 推論延遲為不同指標，"
+            "分別依 API 原始欄位呈現。"
         )
 
     else:
-        st.info("目前沒有測站資料。")
+        st.info("目前沒有可用的測站資料。")
 
-    if metrics_error:
-        st.warning(f"無法取得測站 Metrics：{metrics_error}")
+    st.markdown("#### API 回應時間")
 
+    api_rows = [
+        {
+            "API": "/health",
+            "回應時間": format_duration_ms(health_ms),
+        },
+        {
+            "API": "/api/v1/stations",
+            "回應時間": format_duration_ms(stations_ms),
+        },
+        {
+            "API": "/api/v1/metrics",
+            "回應時間": format_duration_ms(metrics_ms),
+        },
+    ]
+
+    st.dataframe(
+        pd.DataFrame(api_rows),
+        use_container_width=True,
+        hide_index=True,
+    )
+
+    st.caption(
+        "API 回應時間由 Streamlit 端量測，"
+        "不會修改 FastAPI 的時間或系統設定。"
+    )
+
+    # AI inference statistics
     st.divider()
+    st.subheader("二、AI 推論統計")
 
-    # ========================================================
-    # 3. 即時三分量波形
-    # ========================================================
+    totals = {
+        "submitted": 0,
+        "replaced": 0,
+        "completed": 0,
+        "errors": 0,
+    }
 
-    st.subheader("三、即時三分量波形")
+    for metric in metrics_stations.values():
 
-    if station_ids:
+        inference = metric.get("inference", {})
 
-        selected_station = st.selectbox(
-            "選擇測站",
-            station_ids,
-            key="waveform_station",
-        )
+        if not isinstance(inference, dict):
+            continue
 
-        waveform_seconds = st.select_slider(
-            "顯示時間範圍（秒）",
-            options=[10, 30, 60, 120, 180],
-            value=60,
-            key="waveform_seconds",
-        )
+        for key in totals:
+            try:
+                totals[key] += int(inference.get(key, 0) or 0)
+            except (ValueError, TypeError):
+                pass
 
-        waveform_data, waveform_error = api_get(
-            f"/api/v1/waveforms/{selected_station}",
-            params={"seconds": waveform_seconds},
-            timeout=20,
-        )
+    cols = st.columns(4)
 
-        if waveform_error:
-            st.warning(f"無法取得波形：{waveform_error}")
+    cols[0].metric("已提交", totals["submitted"])
+    cols[1].metric("已取代", totals["replaced"])
+    cols[2].metric("已完成", totals["completed"])
+    cols[3].metric("錯誤數", totals["errors"])
 
-        elif waveform_data:
+    if metrics_stations:
 
-            components = waveform_data.get("components", {})
+        inference_rows = []
 
-            sampling_rate = waveform_data.get(
-                "sampling_rate",
-                20.0,
-            )
+        for station_id, metric in metrics_stations.items():
 
-            st.caption(
-                f"測站：{selected_station}｜"
-                f"取樣率：{sampling_rate} Hz｜"
-                f"API 要求範圍：{waveform_data.get('requested_seconds', waveform_seconds)} 秒"
-            )
+            inference = metric.get("inference", {})
 
-            for component in ["Z", "N", "E"]:
-
-                st.markdown(f"**{component} 分量**")
-
-                plot_waveform(
-                    component,
-                    components.get(component, {}),
-                    waveform_seconds,
-                    sampling_rate,
-                )
-
-            buffer_status = waveform_data.get(
-                "buffer_status",
-                {},
-            )
-
-            with st.expander("查看 Buffer 詳細資訊"):
-                st.json(buffer_status)
-
-    else:
-        st.info("取得測站清單後，這裡會顯示三分量波形。")
-
-    st.divider()
-
-    # ========================================================
-    # 4. AI 推論統計
-    # ========================================================
-
-    st.subheader("四、AI 推論狀態")
-
-    if metrics_data:
-
-        metric_stations = metrics_data.get(
-            "stations",
-            metrics_data,
-        )
-
-        if isinstance(metric_stations, dict):
-            station_metrics_list = metric_stations.values()
-
-        elif isinstance(metric_stations, list):
-            station_metrics_list = metric_stations
-
-        else:
-            station_metrics_list = []
-
-        submitted = 0
-        replaced = 0
-        completed = 0
-        errors = 0
-
-        for item in station_metrics_list:
-
-            if not isinstance(item, dict):
+            if not isinstance(inference, dict):
                 continue
 
-            inference = item.get("inference", {})
-
-            submitted += inference.get("submitted", 0) or 0
-            replaced += inference.get("replaced", 0) or 0
-            completed += inference.get("completed", 0) or 0
-            errors += inference.get("errors", 0) or 0
-
-        c1, c2, c3, c4 = st.columns(4)
-
-        c1.metric("已提交", submitted)
-        c2.metric("已取代", replaced)
-        c3.metric("已完成", completed)
-        c4.metric("錯誤數", errors)
-
-        if station_ids:
-
-            selected_metrics = get_station_metrics(
-                metrics_data,
-                st.session_state.get(
-                    "waveform_station",
-                    station_ids[0],
+            inference_rows.append({
+                "測站": station_id,
+                "最近推論延遲": format_duration_ms(
+                    inference.get("last_inference_latency_ms")
                 ),
+                "最後推論開始時間（UTC+8）": format_taipei_time(
+                    inference.get("last_inference_started_at")
+                ),
+                "最後推論完成時間（UTC+8）": format_taipei_time(
+                    inference.get("last_inference_completed_at")
+                ),
+            })
+
+        if inference_rows:
+            st.dataframe(
+                pd.DataFrame(inference_rows),
+                use_container_width=True,
+                hide_index=True,
             )
 
-            inference = selected_metrics.get("inference", {})
-            last_result = inference.get("last_result")
 
-            with st.expander("查看目前測站最後一次推論結果"):
+# ============================================================
+# Section 2: Live scrolling waveform
+# Refresh every 1 second
+# ============================================================
 
-                if last_result:
-                    st.json(last_result)
-
-                else:
-                    st.info("目前尚無推論結果。")
-
-    else:
-        st.info("目前沒有推論統計資料。")
+@st.fragment(run_every=WAVEFORM_REFRESH_SECONDS)
+def live_waveform():
 
     st.divider()
+    st.subheader("三、即時地震波形監看")
 
-    # ========================================================
-    # 5. 上傳任務狀態
-    # ========================================================
+    station_ids = st.session_state.get(
+        "eew_station_ids",
+        [],
+    )
 
-    st.subheader("五、上傳任務狀態")
+    if not station_ids:
+        st.info("正在等待測站清單...")
+        return
+
+    selected_station = st.selectbox(
+        "選擇測站",
+        station_ids,
+        key="live_waveform_station",
+    )
+
+    waveform_data, waveform_error, waveform_ms = api_get(
+        f"/api/v1/waveforms/{selected_station}",
+        params={"seconds": WAVEFORM_SECONDS},
+        timeout=15,
+    )
+
+    if waveform_error:
+        st.warning(f"波形資料取得失敗：{waveform_error}")
+        return
+
+    if not isinstance(waveform_data, dict):
+        st.warning("API 沒有回傳有效波形資料。")
+        return
+
+    components = waveform_data.get("components", {})
+
+    if not isinstance(components, dict):
+        st.warning("API 回傳的 components 格式不正確。")
+        return
+
+    sampling_rate = waveform_data.get("sampling_rate", 20.0)
+
+    fig = create_waveform_figure(waveform_data)
+
+    st.plotly_chart(
+        fig,
+        use_container_width=True,
+        config={
+            "displayModeBar": False,
+            "scrollZoom": False,
+            "responsive": True,
+        },
+        key="eew_live_waveform",
+    )
+
+    counts = {}
+
+    for component in ["Z", "N", "E"]:
+        item = components.get(component, {})
+        values = item.get("data", []) if isinstance(item, dict) else []
+        counts[component] = len(values) if values else 0
+
+    cols = st.columns(4)
+
+    cols[0].metric("取樣率", f"{sampling_rate} Hz")
+    cols[1].metric("Z 原始筆數", counts["Z"])
+    cols[2].metric("N 原始筆數", counts["N"])
+    cols[3].metric("E 原始筆數", counts["E"])
+
+    st.caption(
+        f"目前顯示最近 {WAVEFORM_SECONDS} 秒波形｜"
+        f"每 {WAVEFORM_REFRESH_SECONDS} 秒更新｜"
+        f"API 回應時間：{format_duration_ms(waveform_ms)}"
+    )
+
+    st.caption(
+        "時間軸使用波形資料本身的 timestamps，"
+        "並在 Streamlit 轉換為台灣時間 UTC+8。"
+    )
+
+
+# ============================================================
+# Section 3: Upload status
+# Refresh every 5 seconds
+# ============================================================
+
+@st.fragment(run_every=5)
+def upload_monitor():
+
+    st.divider()
+    st.subheader("四、事件上傳與每日同步狀態")
+
+    upload_data, upload_error, _ = api_get(
+        "/api/v1/upload-status"
+    )
 
     if upload_error:
-        st.warning(f"無法取得上傳狀態：{upload_error}")
+        st.warning(f"上傳狀態取得失敗：{upload_error}")
+        return
 
-    elif upload_data:
+    statuses = get_upload_statuses(upload_data)
 
-        statuses = upload_data.get(
-            "statuses",
-            upload_data,
-        )
+    if not statuses:
+        st.info("目前沒有上傳任務狀態。")
+        return
 
-        if isinstance(statuses, dict):
+    task_names = [
+        ("realtime_event", "即時事件上傳"),
+        ("daily_sync", "每日同步"),
+    ]
 
-            for task_name, task_info in statuses.items():
+    cols = st.columns(2)
 
-                with st.container(border=True):
+    for index, (task_key, display_name) in enumerate(task_names):
 
-                    st.markdown(f"#### {task_name}")
+        task_info = statuses.get(task_key)
 
-                    if task_info is None:
-                        st.info("目前沒有狀態資料")
-                        continue
+        with cols[index]:
 
-                    if not isinstance(task_info, dict):
-                        st.write(task_info)
-                        continue
+            with st.container(border=True):
 
-                    status = task_info.get(
-                        "status",
-                        "未知",
-                    )
+                st.markdown(f"**{display_name}**")
 
-                    if status == "SUCCESS":
-                        st.success(f"任務狀態：{status}")
+                if task_info is None:
+                    st.info("尚無任務紀錄")
+                    continue
 
-                    elif status in ["FAILED", "ERROR"]:
-                        st.error(f"任務狀態：{status}")
+                if not isinstance(task_info, dict):
+                    st.info("目前沒有可讀取的任務資訊")
+                    continue
 
-                    else:
-                        st.info(f"任務狀態：{status}")
+                raw_status = task_info.get("status")
 
-                    c1, c2, c3 = st.columns(3)
+                display_status, status_type = (
+                    translate_upload_status(raw_status)
+                )
 
-                    c1.metric(
-                        "嘗試次數",
-                        task_info.get("attempt_count", "—"),
-                    )
+                if status_type == "success":
+                    st.success(display_status)
 
-                    verified = task_info.get("verified")
+                elif status_type == "error":
+                    st.error(display_status)
 
-                    c2.metric(
-                        "驗證狀態",
-                        (
-                            "已驗證"
-                            if verified is True
-                            else "未驗證"
-                            if verified is False
-                            else "未知"
-                        ),
-                    )
+                elif status_type == "warning":
+                    st.warning(display_status)
 
-                    cleanup = task_info.get("cleanup_allowed")
+                else:
+                    st.info(display_status)
 
-                    c3.metric(
-                        "清理許可",
-                        (
-                            "允許"
-                            if cleanup is True
-                            else "不允許"
-                            if cleanup is False
-                            else "未知"
-                        ),
-                    )
+                updated_at = task_info.get("updated_at")
 
-                    st.caption(
-                        f"目標：{task_info.get('target_id', '—')}"
-                    )
+                st.markdown("**上次更新時間**")
 
-                    st.caption(
-                        f"建立時間：{task_info.get('created_at', '—')}"
-                    )
+                st.write(
+                    format_taipei_time(updated_at)
+                    + "（UTC+8）"
+                )
 
-                    st.caption(
-                        f"更新時間：{task_info.get('updated_at', '—')}"
-                    )
-
-                    if task_info.get("task_id"):
-                        with st.expander("查看任務 ID"):
-                            st.code(task_info["task_id"])
-
-        else:
-            st.json(upload_data)
-
-        st.caption(
-            "注意：這裡顯示的是 API 回報的任務狀態。"
-            "SUCCESS 不等同於 Recorder 完成事件波形已存在 Hugging Face Dataset。"
-        )
-
-    else:
-        st.info("目前沒有上傳任務資料。")
+    st.caption(
+        "狀態與時間直接使用 API 回傳的任務紀錄。"
+        "SUCCESS 代表該任務回報成功，不代表所有類型的事件資料都已存在 Dataset。"
+    )
 
 
 # ============================================================
-# 執行即時監控
+# Main layout
 # ============================================================
 
-live_dashboard()
+system_monitor()
+live_waveform()
+upload_monitor()
+
+st.divider()
+
+st.caption(
+    "EEW Live Monitoring｜"
+    "資料由 FastAPI 提供，顯示時間統一使用台灣時間 UTC+8。"
+)
