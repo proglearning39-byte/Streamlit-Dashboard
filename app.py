@@ -48,7 +48,21 @@ WAVEFORM_SECONDS = 200
 
 # 手機版僅在圖表上顯示最近 100 秒，避免窄螢幕上波形過度擁擠。
 # 只影響圖表顯示範圍，不影響前端累積、API 請求或後端 Buffer。
+# 同時也是手機版縮放 slider 的最大值與預設值。
 MOBILE_WAVEFORM_SECONDS = 100
+
+# 手機版縮放 slider 的下限與步進（只影響圖表顯示範圍）。
+# 下限 40 秒的設定理由：
+#   - 手機繪圖區寬度約 250～300 px。以 20 Hz 計，40 秒 = 800 筆樣本，
+#     約每 px 2.5～3 筆，線條仍連續平滑；若再縮短（例如 20 秒 = 400 筆，
+#     每 px 約 1.4 筆）就會逼近「一個樣本一個像素」，只剩局部線段。
+#   - 近場地震 P 波與 S 波相隔約 10～30 秒，40 秒仍足以在同一畫面看到
+#     背景雜訊 → P 波 → S 波的完整變化趨勢。
+#   - 上限 100 秒（約每 px 7 筆）已是手機版可辨識的最密程度，不再放寬。
+# 40～100 秒、每 10 秒一格，共 7 個位置，每個位置都落在可辨識範圍內。
+MOBILE_WAVEFORM_MIN_SECONDS = 40
+MOBILE_WAVEFORM_STEP_SECONDS = 10
+MOBILE_WAVEFORM_SLIDER_KEY = "mobile_waveform_display_seconds"
 
 # API 請求參數維持原本可用的 60 秒，避免 422
 API_WAVEFORM_SECONDS = 60
@@ -468,17 +482,77 @@ def metric_display(value, default="—"):
 
 
 # ============================================================
+# Mobile waveform zoom helpers
+# ============================================================
+
+def clamp_mobile_seconds(value):
+    """將手機版顯示秒數限制在 [MIN, MOBILE_WAVEFORM_SECONDS] 內。"""
+    try:
+        value = int(value)
+    except (ValueError, TypeError):
+        return MOBILE_WAVEFORM_SECONDS
+
+    return max(
+        MOBILE_WAVEFORM_MIN_SECONDS,
+        min(MOBILE_WAVEFORM_SECONDS, value),
+    )
+
+
+def mobile_zoom_slider():
+    """
+    手機版專用的共用縮放 slider（Z/N/E 三張圖共用），回傳目前顯示秒數。
+
+    狀態管理：
+    - 以固定 key 存在 st.session_state；只有「尚未初始化或值不合法」時才寫入
+      預設值 100 秒。之後每秒 fragment 重跑都不會重設。
+    - 呼叫 st.slider 時不傳 value，避免「同時用 value 與 session_state
+      指定預設值」造成的警告與重設。
+    - key 與測站無關，因此切換測站不會重設使用者設定。
+    - 此函式只在 live_waveform fragment 內呼叫，調整 slider 只會
+      重跑該 fragment，圖表立即更新，也不會動到歷史波形資料。
+    """
+    key = MOBILE_WAVEFORM_SLIDER_KEY
+
+    current = st.session_state.get(key)
+    if (
+        not isinstance(current, int)
+        or current < MOBILE_WAVEFORM_MIN_SECONDS
+        or current > MOBILE_WAVEFORM_SECONDS
+    ):
+        st.session_state[key] = MOBILE_WAVEFORM_SECONDS
+
+    selected = st.slider(
+        "波形顯示時間（秒）",
+        min_value=MOBILE_WAVEFORM_MIN_SECONDS,
+        max_value=MOBILE_WAVEFORM_SECONDS,
+        step=MOBILE_WAVEFORM_STEP_SECONDS,
+        format="%d 秒",
+        key=key,
+        help="數值越小，波形放大越多；Z、N、E 三張圖同步縮放。",
+    )
+
+    return clamp_mobile_seconds(selected)
+
+
+# ============================================================
 # Plotly waveform
 # ============================================================
 
-def create_waveform_figure(waveform_data, is_mobile=False):
+def create_waveform_figure(
+    waveform_data,
+    is_mobile=False,
+    mobile_display_seconds=None,
+):
     """建立白底藍線 Z/N/E 即時波形。
 
     is_mobile=False：電腦版，維持原本共用 X 軸的三列結構，
                      增加子圖間距與整體高度。
     is_mobile=True ：手機版，三軸上下獨立排列，每個子圖有自己的
-                     X 軸與 Y 軸刻度，只顯示最近 MOBILE_WAVEFORM_SECONDS
-                     秒，且每個子圖維持橫向長條比例（約 1.6～2 : 1）。
+                     X 軸與 Y 軸刻度。顯示秒數由 mobile_display_seconds
+                     （手機 slider）決定，限制在
+                     [MOBILE_WAVEFORM_MIN_SECONDS, MOBILE_WAVEFORM_SECONDS]；
+                     未提供時使用 MOBILE_WAVEFORM_SECONDS。
+                     每個子圖維持橫向長條比例（約 2 : 1）。
     """
 
     components = waveform_data.get("components", {})
@@ -487,21 +561,39 @@ def create_waveform_figure(waveform_data, is_mobile=False):
     )
 
     if is_mobile:
-        # 手機可用圖寬約 280～350px（扣除頁面留白與左右 margin）。
-        # 總高 780、上下 margin 各 50 → 繪圖區 680px；
-        # vertical_spacing 0.12 → 兩個間隔各約 82px
-        #（容納子圖標題、X 軸刻度與 X 軸標題），
-        # 每個子圖高度約 172px，與圖寬形成橫向長條比例。
-        display_seconds = MOBILE_WAVEFORM_SECONDS
-        vertical_spacing = 0.12
-        figure_height = 780
-        figure_margin = {"l": 50, "r": 12, "t": 50, "b": 50}
+        display_seconds = clamp_mobile_seconds(
+            mobile_display_seconds
+            if mobile_display_seconds is not None
+            else MOBILE_WAVEFORM_SECONDS
+        )
+
+        # 手機可用繪圖寬度約 250～300 px（扣除頁面留白與左右 margin）。
+        # 每個子圖繪圖區高度 130 px → 長寬比約 2 : 1（窄機型約 1.7 : 1），
+        # 維持橫向長條，不會變成接近正方形。
+        # 子圖間隔 48 px，剛好容納下一張圖的標題與上一張圖的 X 軸刻度。
+        subplot_px = 130
+        gap_px = 48
+        figure_margin = {"l": 46, "r": 12, "t": 30, "b": 48}
+        plot_area_px = 3 * subplot_px + 2 * gap_px
+        figure_height = (
+            plot_area_px + figure_margin["t"] + figure_margin["b"]
+        )
+        # vertical_spacing 為「繪圖區高度」的比例。
+        vertical_spacing = gap_px / plot_area_px
         tick_size = 10
         axis_title_size = 11
         subplot_title_size = 13
-        # 100 秒範圍每 30 秒一個主刻度，約 3～4 個標籤，避免擁擠。
-        x_dtick = 30000
-        x_minor_dtick = 10000
+
+        # 依目前顯示秒數調整刻度，維持約 3～4 個時間標籤，避免擁擠。
+        if display_seconds >= 80:
+            x_dtick = 30000
+            x_minor_dtick = 10000
+        elif display_seconds >= 50:
+            x_dtick = 20000
+            x_minor_dtick = 10000
+        else:
+            x_dtick = 10000
+            x_minor_dtick = 5000
     else:
         display_seconds = WAVEFORM_SECONDS
         vertical_spacing = 0.11
@@ -566,7 +658,7 @@ def create_waveform_figure(waveform_data, is_mobile=False):
             df = df.dropna()
 
             # 前端顯示最近 200 秒；20 Hz 時最多 4000 筆。
-            # 手機版僅取最近 MOBILE_WAVEFORM_SECONDS 秒。
+            # 手機版僅取目前 slider 所選的最近 display_seconds 秒。
             max_samples = int(
                 display_seconds * sampling_rate
             )
@@ -680,7 +772,13 @@ def create_waveform_figure(waveform_data, is_mobile=False):
         },
         showlegend=False,
         hovermode="closest" if is_mobile else "x unified",
-        uirevision="eew-live-waveform",
+        # 電腦版維持原值；手機版讓 uirevision 隨 slider 秒數變化，
+        # 確保調整縮放後 Plotly 會採用新的 X 軸範圍。
+        uirevision=(
+            f"eew-live-waveform-m{display_seconds}"
+            if is_mobile
+            else "eew-live-waveform"
+        ),
     )
 
     fig.update_annotations(
@@ -691,8 +789,16 @@ def create_waveform_figure(waveform_data, is_mobile=False):
     )
 
     if is_mobile:
-        # 手機版：三個子圖各自顯示 X 軸標題，字串縮短以免超出螢幕寬度。
-        fig.update_xaxes(title_text="時間（UTC+8）")
+        # 手機版：三個子圖各自保留 X 軸刻度；僅最下方子圖顯示 X 軸標題，
+        # 節省垂直空間。
+        fig.update_xaxes(title_text="時間（UTC+8）", row=3)
+
+        # 手機版由 Streamlit slider 控制時間範圍：
+        # 關閉 pan / 框選縮放（dragmode=False）並鎖定軸範圍（fixedrange），
+        # 避免觸控拖曳圖表與瀏覽器上下滑動互相干擾。
+        fig.update_xaxes(fixedrange=True)
+        fig.update_yaxes(fixedrange=True)
+        fig.update_layout(dragmode=False)
     else:
         fig.update_xaxes(
             title_text="波形時間（台灣時間 UTC+8）",
@@ -967,6 +1073,17 @@ def live_waveform():
         key="live_waveform_station",
     )
 
+    # 裝置判斷只做一次，圖表與 slider 共用。
+    is_mobile = is_mobile_client()
+
+    # 手機版專用縮放 slider（Z/N/E 共用），放在圖表上方。
+    # 放在 fragment 內：調整時只重跑本 fragment，圖表立即更新，
+    # 且置於 API 請求之前，即使 API 暫時失敗 slider 也不會消失。
+    # 電腦版不顯示，也不使用此設定。
+    mobile_seconds = None
+    if is_mobile:
+        mobile_seconds = mobile_zoom_slider()
+
     waveform_data, waveform_error, waveform_ms = api_get(
         f"/api/v1/waveforms/{selected_station}",
         params={"seconds": API_WAVEFORM_SECONDS},
@@ -992,11 +1109,10 @@ def live_waveform():
     waveform_data = merge_waveform_history(selected_station, waveform_data)
     sampling_rate = waveform_data.get("sampling_rate", 20.0)
 
-    is_mobile = is_mobile_client()
-
     fig = create_waveform_figure(
         waveform_data,
         is_mobile=is_mobile,
+        mobile_display_seconds=mobile_seconds,
     )
 
     st.plotly_chart(
@@ -1103,7 +1219,7 @@ def live_waveform():
 
     st.caption(
         f"目前顯示最近 "
-        f"{MOBILE_WAVEFORM_SECONDS if is_mobile else WAVEFORM_SECONDS}"
+        f"{mobile_seconds if is_mobile else WAVEFORM_SECONDS}"
         f" 秒波形｜"
         f"每 {WAVEFORM_REFRESH_SECONDS} 秒更新｜"
         f"API 回應時間：{format_duration_ms(waveform_ms)}"
