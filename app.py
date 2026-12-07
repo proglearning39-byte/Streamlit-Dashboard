@@ -43,8 +43,12 @@ API_TOKEN = st.secrets.get("EEW_API_TOKEN", "")
 
 TAIPEI_TZ = timezone(timedelta(hours=8))
 
-# 前端顯示最近 200 秒
+# 前端顯示最近 200 秒（電腦版；同時也是前端累積資料的保留秒數）
 WAVEFORM_SECONDS = 200
+
+# 手機版僅在圖表上顯示最近 100 秒，避免窄螢幕上波形過度擁擠。
+# 只影響圖表顯示範圍，不影響前端累積、API 請求或後端 Buffer。
+MOBILE_WAVEFORM_SECONDS = 100
 
 # API 請求參數維持原本可用的 60 秒，避免 422
 API_WAVEFORM_SECONDS = 60
@@ -473,7 +477,8 @@ def create_waveform_figure(waveform_data, is_mobile=False):
     is_mobile=False：電腦版，維持原本共用 X 軸的三列結構，
                      增加子圖間距與整體高度。
     is_mobile=True ：手機版，三軸上下獨立排列，每個子圖有自己的
-                     X 軸與 Y 軸刻度，間距與單一波形高度都加大。
+                     X 軸與 Y 軸刻度，只顯示最近 MOBILE_WAVEFORM_SECONDS
+                     秒，且每個子圖維持橫向長條比例（約 1.6～2 : 1）。
     """
 
     components = waveform_data.get("components", {})
@@ -482,15 +487,23 @@ def create_waveform_figure(waveform_data, is_mobile=False):
     )
 
     if is_mobile:
-        vertical_spacing = 0.13
-        figure_height = 1250
+        # 手機可用圖寬約 280～350px（扣除頁面留白與左右 margin）。
+        # 總高 780、上下 margin 各 50 → 繪圖區 680px；
+        # vertical_spacing 0.12 → 兩個間隔各約 82px
+        #（容納子圖標題、X 軸刻度與 X 軸標題），
+        # 每個子圖高度約 172px，與圖寬形成橫向長條比例。
+        display_seconds = MOBILE_WAVEFORM_SECONDS
+        vertical_spacing = 0.12
+        figure_height = 780
         figure_margin = {"l": 50, "r": 12, "t": 50, "b": 50}
         tick_size = 10
         axis_title_size = 11
         subplot_title_size = 13
-        x_dtick = 60000
+        # 100 秒範圍每 30 秒一個主刻度，約 3～4 個標籤，避免擁擠。
+        x_dtick = 30000
         x_minor_dtick = 10000
     else:
+        display_seconds = WAVEFORM_SECONDS
         vertical_spacing = 0.11
         figure_height = 820
         figure_margin = {"l": 55, "r": 20, "t": 65, "b": 45}
@@ -553,8 +566,9 @@ def create_waveform_figure(waveform_data, is_mobile=False):
             df = df.dropna()
 
             # 前端顯示最近 200 秒；20 Hz 時最多 4000 筆。
+            # 手機版僅取最近 MOBILE_WAVEFORM_SECONDS 秒。
             max_samples = int(
-                WAVEFORM_SECONDS * sampling_rate
+                display_seconds * sampling_rate
             )
 
             df = df.tail(max_samples)
@@ -608,7 +622,7 @@ def create_waveform_figure(waveform_data, is_mobile=False):
     if all_times:
         latest_time = max(all_times)
         earliest_time = latest_time - timedelta(
-            seconds=WAVEFORM_SECONDS
+            seconds=display_seconds
         )
 
         fig.update_xaxes(
@@ -978,9 +992,11 @@ def live_waveform():
     waveform_data = merge_waveform_history(selected_station, waveform_data)
     sampling_rate = waveform_data.get("sampling_rate", 20.0)
 
+    is_mobile = is_mobile_client()
+
     fig = create_waveform_figure(
         waveform_data,
-        is_mobile=is_mobile_client(),
+        is_mobile=is_mobile,
     )
 
     st.plotly_chart(
@@ -1086,7 +1102,9 @@ def live_waveform():
         )
 
     st.caption(
-        f"目前顯示最近 {WAVEFORM_SECONDS} 秒波形｜"
+        f"目前顯示最近 "
+        f"{MOBILE_WAVEFORM_SECONDS if is_mobile else WAVEFORM_SECONDS}"
+        f" 秒波形｜"
         f"每 {WAVEFORM_REFRESH_SECONDS} 秒更新｜"
         f"API 回應時間：{format_duration_ms(waveform_ms)}"
     )
