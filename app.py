@@ -795,7 +795,7 @@ if is_admin and st.session_state.get("eew_leader_owner"):
 # Refresh every 5 seconds
 # ============================================================
 
-@st.fragment(run_every=5)
+@st.fragment(run_every=15)
 def system_monitor():
 
     st.subheader("一、系統與測站狀態")
