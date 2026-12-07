@@ -711,7 +711,6 @@ def create_waveform_figure(waveform_data):
 
 try:
     redis_client = get_redis()
-    redis_client.ping()
 except Exception as exc:
     st.error(f"Redis 尚未設定或連線失敗：{exc}")
     st.info("請在 Streamlit Secrets 設定 REDIS_URL，並確認 requirements.txt 已加入 redis 套件。")
