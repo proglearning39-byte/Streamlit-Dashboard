@@ -25,7 +25,13 @@ API_URL = st.secrets.get("EEW_API_URL", "").rstrip("/")
 API_TOKEN = st.secrets.get("EEW_API_TOKEN", "")
 
 TAIPEI_TZ = timezone(timedelta(hours=8))
+
+# 前端顯示最近 200 秒
 WAVEFORM_SECONDS = 200
+
+# API 請求參數維持原本可用的 60 秒，避免 422
+API_WAVEFORM_SECONDS = 60
+
 WAVEFORM_REFRESH_SECONDS = 1
 
 HEADERS = {}
@@ -79,7 +85,14 @@ def api_get(path, params=None, timeout=12):
         if code in (401, 403):
             return None, "API Token 驗證失敗", elapsed_ms
 
-        return None, f"API HTTP 錯誤：{code}", elapsed_ms
+        detail = ""
+        if exc.response is not None:
+            try:
+                detail = exc.response.text[:500]
+            except Exception:
+                pass
+
+        return None, f"API HTTP 錯誤：{code}｜{detail}", elapsed_ms
 
     except (ValueError, requests.exceptions.RequestException) as exc:
         elapsed_ms = (time.perf_counter() - start) * 1000
@@ -314,123 +327,22 @@ def translate_upload_status(status):
 
 
 # ============================================================
-# Waveform data helpers
-# ============================================================
-
-def normalize_waveform_payload(waveform_data):
-    """相容不同 API 包裝方式，統一取得 Z/N/E 元件資料。"""
-
-    if not isinstance(waveform_data, dict):
-        return {}, {}
-
-    payload = waveform_data.get("data", waveform_data)
-    if not isinstance(payload, dict):
-        payload = waveform_data
-
-    components = payload.get("components")
-    if not isinstance(components, dict):
-        components = {
-            axis: payload.get(axis)
-            for axis in ("Z", "N", "E")
-            if isinstance(payload.get(axis), dict)
-        }
-
-    if not isinstance(components, dict):
-        components = {}
-
-    buffer_status = payload.get(
-        "buffer_status",
-        waveform_data.get("buffer_status", {}),
-    )
-    if not isinstance(buffer_status, dict):
-        buffer_status = {}
-
-    return components, buffer_status
-
-
-def waveform_component_frame(component_data):
-    """將單一分量的資料與時間戳整理成 DataFrame。"""
-
-    if not isinstance(component_data, dict):
-        return pd.DataFrame(columns=["time", "value"])
-
-    values = component_data.get("data", [])
-    timestamps = component_data.get("timestamps", [])
-
-    if values is None or timestamps is None:
-        return pd.DataFrame(columns=["time", "value"])
-
-    try:
-        if len(values) == 0 or len(timestamps) == 0:
-            return pd.DataFrame(columns=["time", "value"])
-        if len(values) != len(timestamps):
-            return pd.DataFrame(columns=["time", "value"])
-    except TypeError:
-        return pd.DataFrame(columns=["time", "value"])
-
-    value_series = pd.to_numeric(
-        pd.Series(values),
-        errors="coerce",
-    )
-
-    timestamp_series = pd.Series(timestamps)
-    numeric_timestamps = pd.to_numeric(
-        timestamp_series,
-        errors="coerce",
-    )
-
-    if numeric_timestamps.notna().any():
-        times = pd.to_datetime(
-            numeric_timestamps,
-            unit="s",
-            utc=True,
-            errors="coerce",
-        )
-    else:
-        times = pd.to_datetime(
-            timestamp_series,
-            utc=True,
-            errors="coerce",
-        )
-
-    df = pd.DataFrame({
-        "time": times,
-        "value": value_series,
-    }).dropna()
-
-    if df.empty:
-        return df
-
-    df["time"] = (
-        df["time"]
-        .dt.tz_convert("Asia/Taipei")
-        .dt.tz_localize(None)
-    )
-
-    return df
-
-
-# ============================================================
 # Plotly waveform
 # ============================================================
 
 def create_waveform_figure(waveform_data):
-    """建立白底、完整座標網格的 Z/N/E 即時波形。"""
+    """建立白底藍線 Z/N/E 即時波形。"""
 
-    components, _ = normalize_waveform_payload(waveform_data)
-
-    try:
-        sampling_rate = float(
-            waveform_data.get("sampling_rate") or 20.0
-        )
-    except (ValueError, TypeError):
-        sampling_rate = 20.0
+    components = waveform_data.get("components", {})
+    sampling_rate = float(
+        waveform_data.get("sampling_rate") or 20.0
+    )
 
     fig = make_subplots(
         rows=3,
         cols=1,
         shared_xaxes=True,
-        vertical_spacing=0.065,
+        vertical_spacing=0.075,
         subplot_titles=(
             "Z - Vertical",
             "N - North / South",
@@ -439,47 +351,96 @@ def create_waveform_figure(waveform_data):
     )
 
     component_names = ["Z", "N", "E"]
+    colors = {
+        "Z": "#2563EB",
+        "N": "#2563EB",
+        "E": "#2563EB",
+    }
+
     all_times = []
 
     for row, component in enumerate(component_names, start=1):
-        df = waveform_component_frame(components.get(component))
 
-        if df.empty:
+        component_data = components.get(component, {})
+
+        if not isinstance(component_data, dict):
             continue
 
-        # 只繪製最近 200 秒；20 Hz 時最多為 4000 筆。
-        max_samples = max(
-            1,
-            int(WAVEFORM_SECONDS * sampling_rate),
-        )
+        values = component_data.get("data", [])
+        timestamps = component_data.get("timestamps", [])
 
-        df = df.tail(max_samples)
-
-        if df.empty:
+        if not values or not timestamps:
             continue
 
-        all_times.extend(df["time"].tolist())
+        if len(values) != len(timestamps):
+            continue
 
-        fig.add_trace(
-            go.Scatter(
-                x=df["time"],
-                y=df["value"],
-                mode="lines",
-                name=component,
-                line={
-                    "color": "#2563EB",
-                    "width": 1.15,
-                },
-                hovertemplate=(
-                    "%{x|%Y-%m-%d %H:%M:%S.%L}"
-                    "<br>振幅：%{y:.3f}"
-                    "<extra>" + component + "</extra>"
+        try:
+            df = pd.DataFrame({
+                "timestamp": pd.to_numeric(
+                    pd.Series(timestamps),
+                    errors="coerce",
                 ),
-                connectgaps=False,
-            ),
-            row=row,
-            col=1,
-        )
+                "value": pd.to_numeric(
+                    pd.Series(values),
+                    errors="coerce",
+                ),
+            })
+
+            df = df.dropna()
+
+            # 前端顯示最近 200 秒；20 Hz 時最多 4000 筆。
+            max_samples = int(
+                WAVEFORM_SECONDS * sampling_rate
+            )
+
+            df = df.tail(max_samples)
+
+            if df.empty:
+                continue
+
+            # API timestamp 為 Unix 秒。
+            # 轉換成台灣時間後，移除 timezone 資訊。
+            df["time"] = (
+                pd.to_datetime(
+                    df["timestamp"],
+                    unit="s",
+                    utc=True,
+                    errors="coerce",
+                )
+                .dt.tz_convert("Asia/Taipei")
+                .dt.tz_localize(None)
+            )
+
+            df = df.dropna(subset=["time"])
+
+            if df.empty:
+                continue
+
+            all_times.extend(df["time"].tolist())
+
+            fig.add_trace(
+                go.Scatter(
+                    x=df["time"],
+                    y=df["value"],
+                    mode="lines",
+                    name=component,
+                    line={
+                        "color": colors[component],
+                        "width": 1.25,
+                    },
+                    hovertemplate=(
+                        "%{x|%Y-%m-%d %H:%M:%S.%L}"
+                        "<br>振幅：%{y}"
+                        "<extra>" + component + "</extra>"
+                    ),
+                ),
+                row=row,
+                col=1,
+            )
+
+        except (ValueError, TypeError, OverflowError):
+            continue
 
     if all_times:
         latest_time = max(all_times)
@@ -487,28 +448,24 @@ def create_waveform_figure(waveform_data):
             seconds=WAVEFORM_SECONDS
         )
 
-        # 200 秒視窗每 20 秒標示一次時間；
-        # 每 5 秒顯示次要網格。
         fig.update_xaxes(
             range=[earliest_time, latest_time],
             type="date",
             tickformat="%H:%M:%S",
-            dtick=20_000,
+            dtick=20000,
             ticks="outside",
-            ticklabelmode="period",
             showticklabels=True,
             showgrid=True,
             gridcolor="#D8DEE8",
             gridwidth=1,
             minor={
-                "dtick": 5_000,
+                "dtick": 5000,
                 "showgrid": True,
                 "gridcolor": "#EEF2F7",
                 "gridwidth": 0.6,
             },
             showline=True,
             linecolor="#94A3B8",
-            linewidth=1,
             zeroline=False,
         )
 
@@ -526,20 +483,17 @@ def create_waveform_figure(waveform_data):
         },
         showline=True,
         linecolor="#94A3B8",
-        linewidth=1,
         zeroline=True,
         zerolinecolor="#94A3B8",
-        zerolinewidth=1,
-        automargin=True,
     )
 
     fig.update_layout(
-        height=780,
+        height=650,
         margin={
-            "l": 75,
-            "r": 25,
-            "t": 75,
-            "b": 65,
+            "l": 55,
+            "r": 20,
+            "t": 65,
+            "b": 45,
         },
         paper_bgcolor="#FFFFFF",
         plot_bgcolor="#FFFFFF",
@@ -562,7 +516,6 @@ def create_waveform_figure(waveform_data):
     fig.update_xaxes(
         title_text="波形時間（台灣時間 UTC+8）",
         row=3,
-        title_standoff=12,
     )
 
     return fig
@@ -632,8 +585,6 @@ def system_monitor():
 
     metrics_stations = get_metrics_stations(metrics_data)
 
-    # 如果 stations API 暫時失敗，
-    # 優先使用 Metrics 的測站清單。
     if not station_ids:
         station_ids = list(metrics_stations.keys())
 
@@ -837,7 +788,7 @@ def live_waveform():
 
     waveform_data, waveform_error, waveform_ms = api_get(
         f"/api/v1/waveforms/{selected_station}",
-        params={"seconds": WAVEFORM_SECONDS},
+        params={"seconds": API_WAVEFORM_SECONDS},
         timeout=15,
     )
 
@@ -849,15 +800,10 @@ def live_waveform():
         st.warning("API 沒有回傳有效波形資料。")
         return
 
-    components, _buffer_status = normalize_waveform_payload(
-        waveform_data
-    )
+    components = waveform_data.get("components", {})
 
-    if not components:
-        st.warning(
-            "API 回傳成功，但找不到 Z/N/E 波形資料；"
-            "請確認波形 API 的回傳欄位。"
-        )
+    if not isinstance(components, dict):
+        st.warning("API 回傳的 components 格式不正確。")
         return
 
     sampling_rate = waveform_data.get("sampling_rate", 20.0)
@@ -880,11 +826,7 @@ def live_waveform():
     for component in ["Z", "N", "E"]:
         item = components.get(component, {})
         values = item.get("data", []) if isinstance(item, dict) else []
-
-        try:
-            counts[component] = len(values) if values is not None else 0
-        except TypeError:
-            counts[component] = 0
+        counts[component] = len(values) if values else 0
 
     cols = st.columns(4)
 
@@ -892,6 +834,86 @@ def live_waveform():
     cols[1].metric("Z 原始筆數", counts["Z"])
     cols[2].metric("N 原始筆數", counts["N"])
     cols[3].metric("E 原始筆數", counts["E"])
+
+    # Waveform Buffer 狀態
+    st.markdown("#### Waveform Buffer 狀態")
+
+    buffer_status = waveform_data.get("buffer_status", {})
+    if not isinstance(buffer_status, dict):
+        buffer_status = {}
+
+    buffer_samples = buffer_status.get("samples", {})
+    if not isinstance(buffer_samples, dict):
+        buffer_samples = {}
+
+    segment_counts = buffer_status.get("segment_counts", {})
+    if not isinstance(segment_counts, dict):
+        segment_counts = {}
+
+    buffer_cols = st.columns(4)
+
+    buffer_cols[0].metric(
+        "Buffer 有效",
+        "是" if buffer_status.get("valid") is True
+        else "否" if buffer_status.get("valid") is False
+        else "—",
+    )
+
+    buffer_cols[1].metric(
+        "Buffer 已滿",
+        "是" if buffer_status.get("full") is True
+        else "否" if buffer_status.get("full") is False
+        else "—",
+    )
+
+    buffer_cols[2].metric(
+        "Buffer 容量",
+        buffer_status.get("buffer_capacity", "—"),
+    )
+
+    buffer_cols[3].metric(
+        "所需樣本數",
+        buffer_status.get("required_samples", "—"),
+    )
+
+    buffer_cols = st.columns(4)
+
+    for index, axis in enumerate(("Z", "N", "E")):
+        buffer_cols[index].metric(
+            f"{axis} Buffer 樣本數",
+            buffer_samples.get(axis, counts[axis]),
+        )
+
+    buffer_cols[3].metric(
+        "連續樣本數",
+        buffer_status.get("continuous_samples", "—"),
+    )
+
+    buffer_cols = st.columns(3)
+
+    buffer_cols[0].metric(
+        "重置次數",
+        buffer_status.get("reset_count", "—"),
+    )
+
+    buffer_cols[1].metric(
+        "資料間隙事件",
+        buffer_status.get("gap_event_count", "—"),
+    )
+
+    buffer_cols[2].metric(
+        "無效原因",
+        buffer_status.get("invalid_reason") or "無",
+    )
+
+    if segment_counts:
+        st.caption(
+            "各分量 Segment 數量："
+            + "｜".join(
+                f"{axis}: {segment_counts.get(axis, '—')}"
+                for axis in ("Z", "N", "E")
+            )
+        )
 
     st.caption(
         f"目前顯示最近 {WAVEFORM_SECONDS} 秒波形｜"
