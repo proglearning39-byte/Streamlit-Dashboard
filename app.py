@@ -326,6 +326,93 @@ def translate_upload_status(status):
     return "尚無紀錄", "info"
 
 
+def merge_waveform_history(station_id, waveform_data):
+    """
+    將 API 每次回傳的最新波形累積在 Streamlit session_state。
+    不增加 API 索取秒數；以 timestamps 去重，僅保留最近 WAVEFORM_SECONDS 秒。
+    """
+    if not isinstance(waveform_data, dict):
+        return waveform_data
+
+    components = waveform_data.get("components", {})
+    if not isinstance(components, dict):
+        return waveform_data
+
+    state_key = f"eew_waveform_history_{station_id}"
+    history = st.session_state.get(state_key, {
+        "components": {"Z": {"data": [], "timestamps": []},
+                       "N": {"data": [], "timestamps": []},
+                       "E": {"data": [], "timestamps": []}},
+        "sampling_rate": waveform_data.get("sampling_rate", 20.0),
+    })
+
+    sampling_rate = waveform_data.get("sampling_rate") or history.get("sampling_rate") or 20.0
+
+    for axis in ("Z", "N", "E"):
+        incoming = components.get(axis, {})
+        if not isinstance(incoming, dict):
+            continue
+
+        new_values = incoming.get("data", [])
+        new_times = incoming.get("timestamps", [])
+        if not isinstance(new_values, (list, tuple)) or not isinstance(new_times, (list, tuple)):
+            continue
+        if not new_values or not new_times:
+            continue
+
+        count = min(len(new_values), len(new_times))
+        new_df = pd.DataFrame({
+            "timestamp": pd.to_numeric(pd.Series(new_times[:count]), errors="coerce"),
+            "value": pd.to_numeric(pd.Series(new_values[:count]), errors="coerce"),
+        }).dropna()
+
+        old = history["components"].get(axis, {})
+        old_values = old.get("data", []) if isinstance(old, dict) else []
+        old_times = old.get("timestamps", []) if isinstance(old, dict) else []
+        old_count = min(len(old_values), len(old_times))
+
+        old_df = pd.DataFrame({
+            "timestamp": pd.to_numeric(pd.Series(old_times[:old_count]), errors="coerce"),
+            "value": pd.to_numeric(pd.Series(old_values[:old_count]), errors="coerce"),
+        }).dropna()
+
+        combined = pd.concat([old_df, new_df], ignore_index=True)
+        if not combined.empty:
+            # 相同 timestamp 代表同一筆樣本，保留最新收到的值。
+            combined = (
+                combined.drop_duplicates(subset=["timestamp"], keep="last")
+                .sort_values("timestamp")
+            )
+            latest_timestamp = combined["timestamp"].max()
+            combined = combined[
+                combined["timestamp"] >= latest_timestamp - WAVEFORM_SECONDS
+            ]
+
+        history["components"][axis] = {
+            "timestamps": combined["timestamp"].tolist() if not combined.empty else [],
+            "data": combined["value"].tolist() if not combined.empty else [],
+        }
+
+    history["sampling_rate"] = sampling_rate
+    st.session_state[state_key] = history
+
+    # 每次仍使用 API 最新回傳的 buffer_status 等即時狀態，
+    # 只有 components 改用前端累積後的資料。
+    merged_data = dict(waveform_data)
+    merged_data["components"] = history["components"]
+    merged_data["sampling_rate"] = sampling_rate
+    return merged_data
+
+
+def metric_display(value, default="—"):
+    """將 API 值轉為 st.metric 可接受的文字或數字。"""
+    if value is None:
+        return default
+    if isinstance(value, (dict, list, tuple)):
+        return str(value)
+    return value
+
+
 # ============================================================
 # Plotly waveform
 # ============================================================
@@ -455,6 +542,8 @@ def create_waveform_figure(waveform_data):
             dtick=20000,
             ticks="outside",
             showticklabels=True,
+            tickfont={"color": "#111827", "size": 12},
+            title_font={"color": "#111827", "size": 13},
             showgrid=True,
             gridcolor="#D8DEE8",
             gridwidth=1,
@@ -471,6 +560,8 @@ def create_waveform_figure(waveform_data):
 
     fig.update_yaxes(
         title_text="振幅",
+        title_font={"color": "#111827", "size": 13},
+        tickfont={"color": "#111827", "size": 12},
         showticklabels=True,
         ticks="outside",
         showgrid=True,
@@ -498,8 +589,8 @@ def create_waveform_figure(waveform_data):
         paper_bgcolor="#FFFFFF",
         plot_bgcolor="#FFFFFF",
         font={
-            "color": "#1F2937",
-            "size": 12,
+            "color": "#111827",
+            "size": 13,
         },
         showlegend=False,
         hovermode="x unified",
@@ -508,8 +599,8 @@ def create_waveform_figure(waveform_data):
 
     fig.update_annotations(
         font={
-            "color": "#334155",
-            "size": 13,
+            "color": "#111827",
+            "size": 14,
         }
     )
 
@@ -806,6 +897,9 @@ def live_waveform():
         st.warning("API 回傳的 components 格式不正確。")
         return
 
+    # API 每次只回傳最新一段資料；在前端累積歷史樣本，
+    # 不增加 seconds 參數，也不要求 API 回傳更多資料。
+    waveform_data = merge_waveform_history(selected_station, waveform_data)
     sampling_rate = waveform_data.get("sampling_rate", 20.0)
 
     fig = create_waveform_figure(waveform_data)
@@ -868,12 +962,12 @@ def live_waveform():
 
     buffer_cols[2].metric(
         "Buffer 容量",
-        buffer_status.get("buffer_capacity", "—"),
+        metric_display(buffer_status.get("buffer_capacity")),
     )
 
     buffer_cols[3].metric(
         "所需樣本數",
-        buffer_status.get("required_samples", "—"),
+        metric_display(buffer_status.get("required_samples")),
     )
 
     buffer_cols = st.columns(4)
@@ -881,36 +975,36 @@ def live_waveform():
     for index, axis in enumerate(("Z", "N", "E")):
         buffer_cols[index].metric(
             f"{axis} Buffer 樣本數",
-            buffer_samples.get(axis, counts[axis]),
+            metric_display(buffer_samples.get(axis, counts[axis])),
         )
 
     buffer_cols[3].metric(
         "連續樣本數",
-        buffer_status.get("continuous_samples", "—"),
+        metric_display(buffer_status.get("continuous_samples")),
     )
 
     buffer_cols = st.columns(3)
 
     buffer_cols[0].metric(
         "重置次數",
-        buffer_status.get("reset_count", "—"),
+        metric_display(buffer_status.get("reset_count")),
     )
 
     buffer_cols[1].metric(
         "資料間隙事件",
-        buffer_status.get("gap_event_count", "—"),
+        metric_display(buffer_status.get("gap_event_count")),
     )
 
     buffer_cols[2].metric(
         "無效原因",
-        buffer_status.get("invalid_reason") or "無",
+        metric_display(buffer_status.get("invalid_reason"), "無"),
     )
 
     if segment_counts:
         st.caption(
             "各分量 Segment 數量："
             + "｜".join(
-                f"{axis}: {segment_counts.get(axis, '—')}"
+                f"{axis}: {metric_display(segment_counts.get(axis))}"
                 for axis in ("Z", "N", "E")
             )
         )
