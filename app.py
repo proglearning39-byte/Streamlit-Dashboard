@@ -1122,7 +1122,7 @@ def live_waveform():
 # Refresh every 5 seconds
 # ============================================================
 
-@st.fragment(run_every=5)
+@st.fragment(run_every=30)
 def upload_monitor():
 
     st.divider()
