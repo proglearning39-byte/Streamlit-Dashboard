@@ -36,7 +36,7 @@ ADMIN_EMAIL = st.secrets.get("ADMIN_EMAIL", "").strip().lower()
 
 TAIPEI_TZ = timezone(timedelta(hours=8))
 WAVEFORM_SECONDS = 200
-WAVEFORM_REFRESH_SECONDS = 1
+WAVEFORM_REFRESH_SECONDS = 3
 
 HEADERS = {}
 if API_TOKEN:
